@@ -6,6 +6,7 @@ from ui.main_window import DACRamanWindow
 
 
 def main():
+
     app = QApplication(sys.argv)
 
     window = DACRamanWindow()
