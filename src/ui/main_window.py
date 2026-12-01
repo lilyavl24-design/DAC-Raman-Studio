@@ -3,9 +3,9 @@ from PySide6.QtWidgets import (
     QWidget,
     QHBoxLayout,
     QVBoxLayout,
-    QLabel,
     QPushButton,
     QListWidget,
+    QLabel,
 )
 
 from plotting.plot_widget import RamanPlotWidget
@@ -16,35 +16,59 @@ class DACRamanWindow(QMainWindow):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle("DAC Raman Studio Alpha 0.3")
+        self.setWindowTitle("DAC Raman Studio Alpha")
         self.resize(1600, 900)
 
         central = QWidget()
         self.setCentralWidget(central)
 
-        layout = QHBoxLayout(central)
+        main_layout = QHBoxLayout(central)
 
-        self.spectra_list = QListWidget()
+        # LEFT
+        left_panel = QVBoxLayout()
 
-        self.plot_widget = RamanPlotWidget()
+        left_panel.addWidget(QLabel("Spectra"))
 
-        controls = QVBoxLayout()
+        spectra_list = QListWidget()
 
-        controls.addWidget(QLabel("Controls"))
+        spectra_list.addItem("P1")
+        spectra_list.addItem("P2")
+        spectra_list.addItem("P3")
 
-        controls.addWidget(QPushButton("Import Spectra"))
+        left_panel.addWidget(spectra_list)
 
-        controls.addWidget(QPushButton("Import Pressure Table"))
+        left_widget = QWidget()
+        left_widget.setLayout(left_panel)
 
-        controls.addWidget(QPushButton("Generate Stack Plot"))
+        # CENTER
 
-        controls.addStretch()
+        plot_widget = RamanPlotWidget()
 
-        controls_widget = QWidget()
-        controls_widget.setLayout(controls)
+        # RIGHT
 
-        layout.addWidget(self.spectra_list, 1)
-        layout.addWidget(self.plot_widget, 4)
-        layout.addWidget(controls_widget, 1)
+        right_panel = QVBoxLayout()
+
+        right_panel.addWidget(QLabel("Controls"))
+
+        right_panel.addWidget(
+            QPushButton("Import Spectra")
+        )
+
+        right_panel.addWidget(
+            QPushButton("Import Pressure Table")
+        )
+
+        right_panel.addWidget(
+            QPushButton("Generate Stack Plot")
+        )
+
+        right_panel.addStretch()
+
+        right_widget = QWidget()
+        right_widget.setLayout(right_panel)
+
+        main_layout.addWidget(left_widget, 1)
+        main_layout.addWidget(plot_widget, 4)
+        main_layout.addWidget(right_widget, 1)
 
         self.setStyleSheet(APP_STYLE)
