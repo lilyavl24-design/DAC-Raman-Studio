@@ -16,7 +16,12 @@ QPushButton {
     padding: 6px;
 }
 
+QPushButton:hover {
+    background-color: #A7D4FF;
+}
+
 QListWidget {
     background-color: #1E293B;
+    border: 1px solid #334155;
 }
 """
