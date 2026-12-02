@@ -24,4 +24,13 @@ QListWidget {
     background-color: #1E293B;
     border: 1px solid #334155;
 }
+
+QTextEdit {
+    background-color: #1E293B;
+    color: #E5E7EB;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 6px;
+}
+
 """
