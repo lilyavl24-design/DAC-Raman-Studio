@@ -1,1 +1,339 @@
+from pathlib import Path
+import csv
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pyqtgraph as pg
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QDoubleSpinBox,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from processing.peak_analysis import track_peak_across_datasets
+from ui.collapsible_section import CollapsibleSection
+
+
+class PeakTrackingView(QWidget):
+
+    def __init__(self, model, parent=None):
+        super().__init__(parent)
+        self.model = model
+        self.tracked_results = []
+        self.build_interface()
+
+    def build_interface(self):
+        main_layout = QHBoxLayout(self)
+        main_layout.setContentsMargins(8, 8, 8, 8)
+        main_layout.setSpacing(8)
+
+        self.plot_widget = pg.PlotWidget()
+        self.plot_widget.setBackground("#111827")
+        self.plot_widget.showGrid(x=True, y=True, alpha=0.15)
+        self.plot_widget.setLabel("bottom", "Pressure", units="GPa")
+        self.plot_widget.setLabel("left", "Raman Shift", units="cm^-1")
+        self.plot_widget.setTitle("Peak Position vs Pressure")
+        main_layout.addWidget(self.plot_widget, 4)
+
+        controls_scroll = QScrollArea()
+        controls_scroll.setWidgetResizable(True)
+        controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        controls_container = QWidget()
+        controls_layout = QVBoxLayout(controls_container)
+        controls_layout.setContentsMargins(4, 4, 4, 4)
+        controls_layout.setSpacing(8)
+        controls_scroll.setWidget(controls_container)
+        main_layout.addWidget(controls_scroll, 1)
+
+        self.input_section = CollapsibleSection("Input Data", expanded=True)
+        self.window_section = CollapsibleSection("Peak Window", expanded=True)
+        self.results_section = CollapsibleSection("Tracked Results", expanded=True)
+        self.export_section = CollapsibleSection("Export", expanded=False)
+
+        controls_layout.addWidget(self.input_section)
+        controls_layout.addWidget(self.window_section)
+        controls_layout.addWidget(self.results_section)
+        controls_layout.addWidget(self.export_section)
+        controls_layout.addStretch()
+
+        self.input_stage_label = QLabel("Input stage: best available")
+        self.input_section.add_widget(self.input_stage_label)
+
+        help_label = QLabel(
+            "Uses baseline-corrected data when available, otherwise "
+            "cosmic-cleaned data, otherwise raw data."
+        )
+        help_label.setWordWrap(True)
+        self.input_section.add_widget(help_label)
+
+        self.window_section.add_widget(QLabel("Minimum Raman shift"))
+        self.peak_min_box = QDoubleSpinBox()
+        self.peak_min_box.setRange(-1000.0, 10000.0)
+        self.peak_min_box.setDecimals(2)
+        self.peak_min_box.setValue(450.0)
+        self.peak_min_box.setSuffix(" cm^-1")
+        self.window_section.add_widget(self.peak_min_box)
+
+        self.window_section.add_widget(QLabel("Maximum Raman shift"))
+        self.peak_max_box = QDoubleSpinBox()
+        self.peak_max_box.setRange(-1000.0, 10000.0)
+        self.peak_max_box.setDecimals(2)
+        self.peak_max_box.setValue(550.0)
+        self.peak_max_box.setSuffix(" cm^-1")
+        self.window_section.add_widget(self.peak_max_box)
+
+        self.window_section.add_widget(QLabel("Minimum prominence fraction"))
+        self.prominence_box = QDoubleSpinBox()
+        self.prominence_box.setRange(0.001, 1.0)
+        self.prominence_box.setDecimals(3)
+        self.prominence_box.setSingleStep(0.01)
+        self.prominence_box.setValue(0.03)
+        self.window_section.add_widget(self.prominence_box)
+
+        self.track_button = QPushButton("Track Strongest Peak")
+        self.track_button.clicked.connect(self.track_peak)
+        self.window_section.add_widget(self.track_button)
+
+        self.clear_button = QPushButton("Clear Tracking Figure")
+        self.clear_button.clicked.connect(self.clear_results)
+        self.window_section.add_widget(self.clear_button)
+
+        self.result_count_label = QLabel("Tracked points: 0")
+        self.results_section.add_widget(self.result_count_label)
+
+        self.results_table = QTableWidget()
+        self.results_table.setColumnCount(4)
+        self.results_table.setHorizontalHeaderLabels(
+            ["Pressure", "Position", "Point", "Stage"]
+        )
+        self.results_table.setMinimumHeight(230)
+        self.results_section.add_widget(self.results_table)
+
+        self.export_csv_button = QPushButton("Export Tracking Data as CSV")
+        self.export_csv_button.clicked.connect(self.export_csv)
+        self.export_section.add_widget(self.export_csv_button)
+
+        self.export_figure_button = QPushButton("Export Tracking Figure")
+        self.export_figure_button.clicked.connect(self.export_figure)
+        self.export_section.add_widget(self.export_figure_button)
+
+    def track_peak(self):
+        x_min = self.peak_min_box.value()
+        x_max = self.peak_max_box.value()
+
+        if x_min >= x_max:
+            QMessageBox.warning(
+                self,
+                "Invalid Peak Window",
+                "The minimum Raman shift must be smaller than the maximum.",
+            )
+            return
+
+        datasets = self.model.datasets(stage="best")
+        if not datasets:
+            QMessageBox.information(
+                self,
+                "No Spectra Available",
+                "Import and check spectra in the Spectra Stack tab first.",
+            )
+            return
+
+        results = track_peak_across_datasets(
+            datasets=datasets,
+            x_min=x_min,
+            x_max=x_max,
+            prominence_fraction=self.prominence_box.value(),
+            minimum_distance=5,
+        )
+
+        if not results:
+            QMessageBox.information(
+                self,
+                "No Peaks Found",
+                "No peak candidates were found in the selected Raman-shift window.",
+            )
+            return
+
+        self.tracked_results = results
+        tracking_key = f"{x_min:.2f}_{x_max:.2f}"
+        self.model.tracked_peaks[tracking_key] = [dict(result) for result in results]
+        self.model.mark_modified()
+        self.update_plot()
+        self.update_table()
+
+    def update_plot(self):
+        self.plot_widget.clear()
+        if not self.tracked_results:
+            return
+
+        pressures = np.asarray(
+            [result["pressure"] for result in self.tracked_results], dtype=float
+        )
+        positions = np.asarray(
+            [result["position"] for result in self.tracked_results], dtype=float
+        )
+
+        self.plot_widget.plot(
+            pressures,
+            positions,
+            pen=pg.mkPen(color="#8BC5FF", width=2),
+            symbol="o",
+            symbolSize=8,
+            symbolBrush="#B58AD8",
+            symbolPen="#FFFFFF",
+        )
+        self.plot_widget.setTitle("Peak Position vs Pressure")
+        self.plot_widget.enableAutoRange()
+
+    def update_table(self):
+        self.results_table.setRowCount(len(self.tracked_results))
+
+        for row, result in enumerate(self.tracked_results):
+            items = [
+                QTableWidgetItem(f"{result['pressure']:.2f}"),
+                QTableWidgetItem(f"{result['position']:.2f}"),
+                QTableWidgetItem(str(result.get("pressure_point", ""))),
+                QTableWidgetItem(result.get("stage", "")),
+            ]
+            for column, item in enumerate(items):
+                self.results_table.setItem(row, column, item)
+
+        self.results_table.resizeColumnsToContents()
+        self.result_count_label.setText(
+            f"Tracked points: {len(self.tracked_results)}"
+        )
+
+    def clear_results(self):
+        self.tracked_results = []
+        self.plot_widget.clear()
+        self.results_table.setRowCount(0)
+        self.result_count_label.setText("Tracked points: 0")
+
+    def export_csv(self):
+        if not self.tracked_results:
+            QMessageBox.information(
+                self, "No Tracking Data", "Create a peak-tracking figure first."
+            )
+            return
+
+        filepath, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Peak Tracking Data",
+            "peak_tracking.csv",
+            "CSV File (*.csv)",
+        )
+        if not filepath:
+            return
+        if not filepath.lower().endswith(".csv"):
+            filepath += ".csv"
+
+        try:
+            with open(filepath, "w", newline="", encoding="utf-8") as output_file:
+                writer = csv.writer(output_file)
+                writer.writerow(
+                    [
+                        "pressure_gpa",
+                        "raman_shift_cm-1",
+                        "pressure_point",
+                        "processing_stage",
+                        "prominence",
+                        "filename",
+                    ]
+                )
+                for result in self.tracked_results:
+                    writer.writerow(
+                        [
+                            result["pressure"],
+                            result["position"],
+                            result.get("pressure_point", ""),
+                            result.get("stage", ""),
+                            result["prominence"],
+                            result["filename"],
+                        ]
+                    )
+            QMessageBox.information(
+                self, "Export Complete", f"Peak-tracking data saved to:\n\n{filepath}"
+            )
+        except Exception as error:
+            QMessageBox.critical(self, "Export Error", str(error))
+
+    def export_figure(self):
+        if not self.tracked_results:
+            QMessageBox.information(
+                self, "No Tracking Figure", "Create a peak-tracking figure first."
+            )
+            return
+
+        filepath, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export Peak Tracking Figure",
+            "peak_position_vs_pressure.png",
+            "PNG Image (*.png);;SVG Vector Graphic (*.svg);;JPEG Image (*.jpg *.jpeg)",
+        )
+        if not filepath:
+            return
+
+        selected = selected_filter.lower()
+        lower_path = filepath.lower()
+        if "svg" in selected and not lower_path.endswith(".svg"):
+            filepath += ".svg"
+        elif "jpeg" in selected and not lower_path.endswith((".jpg", ".jpeg")):
+            filepath += ".jpg"
+        elif "png" in selected and not lower_path.endswith(".png"):
+            filepath += ".png"
+
+        pressures = np.asarray(
+            [result["pressure"] for result in self.tracked_results], dtype=float
+        )
+        positions = np.asarray(
+            [result["position"] for result in self.tracked_results], dtype=float
+        )
+
+        try:
+            figure, axis = plt.subplots(figsize=(6.5, 5.0), facecolor="white")
+            axis.set_facecolor("white")
+            axis.plot(
+                pressures,
+                positions,
+                color="black",
+                linewidth=1.2,
+                marker="o",
+                markersize=5,
+            )
+            axis.set_xlabel("Pressure (GPa)", fontsize=12)
+            axis.set_ylabel(r"Raman shift (cm$^{-1}$)", fontsize=12)
+            axis.tick_params(direction="out", labelsize=10, length=5, width=1.0)
+            axis.spines["top"].set_visible(False)
+            axis.spines["right"].set_visible(False)
+            axis.grid(False)
+            figure.tight_layout()
+
+            extension = Path(filepath).suffix.lower()
+            if extension == ".svg":
+                figure.savefig(filepath, format="svg", facecolor="white", bbox_inches="tight")
+            elif extension in (".jpg", ".jpeg"):
+                figure.savefig(filepath, format="jpeg", dpi=600, facecolor="white", bbox_inches="tight")
+            else:
+                figure.savefig(filepath, format="png", dpi=600, facecolor="white", bbox_inches="tight")
+
+            plt.close(figure)
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                f"Peak-tracking figure saved to:\n\n{filepath}",
+            )
+        except Exception as error:
+            plt.close("all")
+            QMessageBox.critical(self, "Export Error", str(error))
 
