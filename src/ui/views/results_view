@@ -1,0 +1,49 @@
+from PySide6.QtWidgets import (
+    QLabel,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+class ResultsView(QWidget):
+
+    def __init__(
+        self,
+        model,
+        parent=None
+    ):
+        super().__init__(parent)
+
+        self.model = model
+
+        layout = QVBoxLayout(self)
+
+        title = QLabel(
+            "Results"
+        )
+
+        title.setStyleSheet(
+            "font-size: 16pt; font-weight: bold;"
+        )
+
+        layout.addWidget(
+            title
+        )
+
+        description = QLabel(
+            "Pressure-dependent mode results, "
+            "fit summaries, FWHM, intensity, "
+            "and future EoS analysis will "
+            "appear here."
+        )
+
+        description.setWordWrap(
+            True
+        )
+
+        layout.addWidget(
+            description
+        )
+
+        layout.addStretch()
+        
