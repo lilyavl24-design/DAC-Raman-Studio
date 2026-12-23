@@ -38,7 +38,9 @@ class ProjectWorkspace(QMainWindow):
             self.figure_tabs
         )
 
-        self.stack_view = StackView()
+        self.stack_view = StackView(
+            self.model
+        )
 
         self.peak_tracking_view = (
             PeakTrackingView(
