@@ -48,13 +48,13 @@ class CollapsibleSection(QWidget):
         )
 
         self.content_layout.setContentsMargins(
-            10,
-            8,
-            10,
-            10
+            7,
+            5,
+            7,
+            6
         )
 
-        self.content_layout.setSpacing(7)
+        self.content_layout.setSpacing(5)
 
         self.content_widget.setVisible(
             expanded
