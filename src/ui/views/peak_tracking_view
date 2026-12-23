@@ -7,6 +7,8 @@ import pyqtgraph as pg
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QHBoxLayout,
@@ -14,13 +16,19 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSpinBox,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from processing.peak_analysis import track_peak_across_datasets
+from processing.peak_analysis import (
+    find_peak_candidates,
+    track_peak_across_datasets,
+)
+from processing.automatic_peak_tracking import track_peak_sequentially
 from ui.collapsible_section import CollapsibleSection
 
 
@@ -30,6 +38,11 @@ class PeakTrackingView(QWidget):
         super().__init__(parent)
         self.model = model
         self.tracked_results = []
+        self.reference_candidates = []
+        self.reference_candidate_position = 0
+        self.preview_datasets = []
+        self.preview_offset = 1.15
+        self._building_reference_list = False
         self.build_interface()
 
     def build_interface(self):
@@ -37,18 +50,39 @@ class PeakTrackingView(QWidget):
         main_layout.setContentsMargins(8, 8, 8, 8)
         main_layout.setSpacing(8)
 
-        self.plot_widget = pg.PlotWidget()
-        self.plot_widget.setBackground("#111827")
-        self.plot_widget.showGrid(x=True, y=True, alpha=0.15)
-        self.plot_widget.setLabel("bottom", "Pressure", units="GPa")
-        self.plot_widget.setLabel("left", "Raman Shift", units="cm^-1")
-        self.plot_widget.setTitle("Peak Position vs Pressure")
-        main_layout.addWidget(self.plot_widget, 4)
+        plot_splitter = QSplitter(Qt.Vertical)
+        main_layout.addWidget(plot_splitter, 4)
+
+        self.stack_plot = pg.PlotWidget()
+        self.configure_plot(
+            self.stack_plot,
+            "Checked Spectra and Detected Peaks",
+            "Raman Shift",
+            "Normalized Intensity + Offset",
+            bottom_units="cm^-1",
+        )
+        plot_splitter.addWidget(self.stack_plot)
+
+        self.tracking_plot = pg.PlotWidget()
+        self.configure_plot(
+            self.tracking_plot,
+            "Peak Position vs Pressure",
+            "Pressure",
+            "Raman Shift",
+            bottom_units="GPa",
+            left_units="cm^-1",
+        )
+        plot_splitter.addWidget(self.tracking_plot)
+        plot_splitter.setSizes([520, 300])
+
+        self.stack_coordinate_text = self.add_coordinate_hover(self.stack_plot)
+        self.tracking_coordinate_text = self.add_coordinate_hover(
+            self.tracking_plot
+        )
 
         controls_scroll = QScrollArea()
         controls_scroll.setWidgetResizable(True)
         controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-
         controls_container = QWidget()
         controls_layout = QVBoxLayout(controls_container)
         controls_layout.setContentsMargins(4, 4, 4, 4)
@@ -57,65 +91,193 @@ class PeakTrackingView(QWidget):
         main_layout.addWidget(controls_scroll, 1)
 
         self.input_section = CollapsibleSection("Input Data", expanded=True)
-        self.window_section = CollapsibleSection("Peak Window", expanded=True)
-        self.results_section = CollapsibleSection("Tracked Results", expanded=True)
+        self.detection_section = CollapsibleSection(
+            "Peak Detection", expanded=True
+        )
+        self.review_section = CollapsibleSection(
+            "Candidate Review", expanded=True
+        )
+        self.results_section = CollapsibleSection(
+            "Tracked Results", expanded=True
+        )
         self.export_section = CollapsibleSection("Export", expanded=False)
 
         controls_layout.addWidget(self.input_section)
-        controls_layout.addWidget(self.window_section)
+        controls_layout.addWidget(self.detection_section)
+        controls_layout.addWidget(self.review_section)
         controls_layout.addWidget(self.results_section)
         controls_layout.addWidget(self.export_section)
         controls_layout.addStretch()
 
-        self.input_stage_label = QLabel("Input stage: best available")
-        self.input_section.add_widget(self.input_stage_label)
-
         help_label = QLabel(
-            "Uses baseline-corrected data when available, otherwise "
-            "cosmic-cleaned data, otherwise raw data."
+            "The preview uses the same checked spectra as Spectra Stack and "
+            "automatically selects baseline-corrected, cosmic-cleaned, or raw "
+            "intensity in that order."
         )
         help_label.setWordWrap(True)
         self.input_section.add_widget(help_label)
 
-        self.window_section.add_widget(QLabel("Minimum Raman shift"))
+        self.refresh_preview_button = QPushButton("Refresh Stacked Preview")
+        self.refresh_preview_button.clicked.connect(self.refresh_stack_preview)
+        self.input_section.add_widget(self.refresh_preview_button)
+
+        self.input_stage_label = QLabel("Input stage: best available")
+        self.input_section.add_widget(self.input_stage_label)
+
+        self.detect_full_spectrum_checkbox = QCheckBox(
+            "Search Entire Spectrum"
+        )
+        self.detect_full_spectrum_checkbox.setChecked(False)
+        self.detect_full_spectrum_checkbox.stateChanged.connect(
+            self.update_window_control_state
+        )
+        self.detection_section.add_widget(self.detect_full_spectrum_checkbox)
+
+        self.detection_section.add_widget(QLabel("Minimum Raman shift"))
         self.peak_min_box = QDoubleSpinBox()
         self.peak_min_box.setRange(-1000.0, 10000.0)
         self.peak_min_box.setDecimals(2)
         self.peak_min_box.setValue(450.0)
         self.peak_min_box.setSuffix(" cm^-1")
-        self.window_section.add_widget(self.peak_min_box)
+        self.detection_section.add_widget(self.peak_min_box)
 
-        self.window_section.add_widget(QLabel("Maximum Raman shift"))
+        self.detection_section.add_widget(QLabel("Maximum Raman shift"))
         self.peak_max_box = QDoubleSpinBox()
         self.peak_max_box.setRange(-1000.0, 10000.0)
         self.peak_max_box.setDecimals(2)
         self.peak_max_box.setValue(550.0)
         self.peak_max_box.setSuffix(" cm^-1")
-        self.window_section.add_widget(self.peak_max_box)
+        self.detection_section.add_widget(self.peak_max_box)
 
-        self.window_section.add_widget(QLabel("Minimum prominence fraction"))
+        self.detection_section.add_widget(
+            QLabel("Sensitivity: lower finds more peaks")
+        )
         self.prominence_box = QDoubleSpinBox()
         self.prominence_box.setRange(0.001, 1.0)
         self.prominence_box.setDecimals(3)
-        self.prominence_box.setSingleStep(0.01)
+        self.prominence_box.setSingleStep(0.005)
         self.prominence_box.setValue(0.03)
-        self.window_section.add_widget(self.prominence_box)
+        self.detection_section.add_widget(self.prominence_box)
 
-        self.track_button = QPushButton("Track Strongest Peak")
+        self.find_all_button = QPushButton("Find Peak Candidates")
+        self.find_all_button.clicked.connect(self.find_reference_candidates)
+        self.detection_section.add_widget(self.find_all_button)
+
+        self.track_button = QPushButton("Track Strongest Peak Across Pressure")
         self.track_button.clicked.connect(self.track_peak)
-        self.window_section.add_widget(self.track_button)
+        self.detection_section.add_widget(self.track_button)
 
-        self.clear_button = QPushButton("Clear Tracking Figure")
+        self.auto_section = CollapsibleSection(
+            "Automatic Mode Tracking", expanded=True
+        )
+        controls_layout.insertWidget(2, self.auto_section)
+
+        self.auto_section.add_widget(QLabel("Initial expected position"))
+        self.initial_position_box = QDoubleSpinBox()
+        self.initial_position_box.setRange(-1000.0, 10000.0)
+        self.initial_position_box.setDecimals(2)
+        self.initial_position_box.setValue(183.0)
+        self.initial_position_box.setSuffix(" cm^-1")
+        self.auto_section.add_widget(self.initial_position_box)
+
+        self.auto_section.add_widget(QLabel("Search left of previous center"))
+        self.search_left_box = QDoubleSpinBox()
+        self.search_left_box.setRange(1.0, 500.0)
+        self.search_left_box.setValue(20.0)
+        self.search_left_box.setSuffix(" cm^-1")
+        self.auto_section.add_widget(self.search_left_box)
+
+        self.auto_section.add_widget(QLabel("Search right of previous center"))
+        self.search_right_box = QDoubleSpinBox()
+        self.search_right_box.setRange(1.0, 500.0)
+        self.search_right_box.setValue(40.0)
+        self.search_right_box.setSuffix(" cm^-1")
+        self.auto_section.add_widget(self.search_right_box)
+
+        self.local_baseline_checkbox = QCheckBox(
+            "Subtract local linear baseline"
+        )
+        self.local_baseline_checkbox.setChecked(True)
+        self.auto_section.add_widget(self.local_baseline_checkbox)
+
+        self.smooth_detection_checkbox = QCheckBox(
+            "Savitzky-Golay smoothing for detection only"
+        )
+        self.smooth_detection_checkbox.setChecked(True)
+        self.auto_section.add_widget(self.smooth_detection_checkbox)
+
+        self.auto_section.add_widget(QLabel("Savitzky-Golay window"))
+        self.savgol_window_box = QSpinBox()
+        self.savgol_window_box.setRange(5, 301)
+        self.savgol_window_box.setSingleStep(2)
+        self.savgol_window_box.setValue(21)
+        self.auto_section.add_widget(self.savgol_window_box)
+
+        self.auto_section.add_widget(QLabel("Polynomial order"))
+        self.polyorder_box = QSpinBox()
+        self.polyorder_box.setRange(1, 7)
+        self.polyorder_box.setValue(3)
+        self.auto_section.add_widget(self.polyorder_box)
+
+        self.auto_section.add_widget(QLabel("Fit model"))
+        self.auto_model_combo = QComboBox()
+        self.auto_model_combo.addItems(
+            ["Pseudo-Voigt", "Gaussian", "Lorentzian"]
+        )
+        self.auto_section.add_widget(self.auto_model_combo)
+
+        self.auto_section.add_widget(QLabel("Fit half-width"))
+        self.fit_half_width_box = QDoubleSpinBox()
+        self.fit_half_width_box.setRange(2.0, 200.0)
+        self.fit_half_width_box.setValue(20.0)
+        self.fit_half_width_box.setSuffix(" cm^-1")
+        self.auto_section.add_widget(self.fit_half_width_box)
+
+        self.use_fitted_center_checkbox = QCheckBox("Use fitted center")
+        self.use_fitted_center_checkbox.setChecked(True)
+        self.auto_section.add_widget(self.use_fitted_center_checkbox)
+
+        self.auto_track_button = QPushButton("Track Mode Automatically")
+        self.auto_track_button.clicked.connect(self.track_mode_automatically)
+        self.auto_section.add_widget(self.auto_track_button)
+
+        self.reference_label = QLabel("Reference spectrum")
+        self.review_section.add_widget(self.reference_label)
+
+        self.reference_combo = QComboBox()
+        self.reference_combo.currentIndexChanged.connect(
+            self.reference_spectrum_changed
+        )
+        self.review_section.add_widget(self.reference_combo)
+
+        self.candidate_status_label = QLabel("Candidates: not scanned")
+        self.review_section.add_widget(self.candidate_status_label)
+
+        self.candidate_position_label = QLabel("Candidate: none")
+        self.review_section.add_widget(self.candidate_position_label)
+
+        self.previous_candidate_button = QPushButton("Previous Peak")
+        self.previous_candidate_button.clicked.connect(
+            self.previous_reference_candidate
+        )
+        self.review_section.add_widget(self.previous_candidate_button)
+
+        self.next_candidate_button = QPushButton("Next Peak")
+        self.next_candidate_button.clicked.connect(
+            self.next_reference_candidate
+        )
+        self.review_section.add_widget(self.next_candidate_button)
+
+        self.clear_button = QPushButton("Clear Peak Markers and Tracking")
         self.clear_button.clicked.connect(self.clear_results)
-        self.window_section.add_widget(self.clear_button)
+        self.review_section.add_widget(self.clear_button)
 
         self.result_count_label = QLabel("Tracked points: 0")
         self.results_section.add_widget(self.result_count_label)
 
-        self.results_table = QTableWidget()
-        self.results_table.setColumnCount(4)
+        self.results_table = QTableWidget(0, 7)
         self.results_table.setHorizontalHeaderLabels(
-            ["Pressure", "Position", "Point", "Stage"]
+            ["Pressure", "Center", "Error", "FWHM", "Point", "Stage", "Fit"]
         )
         self.results_table.setMinimumHeight(230)
         self.results_section.add_widget(self.results_table)
@@ -128,24 +290,474 @@ class PeakTrackingView(QWidget):
         self.export_figure_button.clicked.connect(self.export_figure)
         self.export_section.add_widget(self.export_figure_button)
 
-    def track_peak(self):
-        x_min = self.peak_min_box.value()
-        x_max = self.peak_max_box.value()
+        self.refresh_stack_preview()
 
-        if x_min >= x_max:
-            QMessageBox.warning(
+    def configure_plot(
+        self,
+        plot,
+        title,
+        bottom_label,
+        left_label,
+        bottom_units=None,
+        left_units=None,
+    ):
+        plot.setBackground("#111827")
+        plot.showGrid(x=True, y=True, alpha=0.15)
+        plot.setTitle(title)
+        if bottom_units:
+            plot.setLabel("bottom", bottom_label, units=bottom_units)
+        else:
+            plot.setLabel("bottom", bottom_label)
+        if left_units:
+            plot.setLabel("left", left_label, units=left_units)
+        else:
+            plot.setLabel("left", left_label)
+
+    def add_coordinate_hover(
+        self,
+        plot,
+        old_text=None
+    ):
+
+        if old_text is not None:
+
+            old_proxy = getattr(
+                old_text,
+                "_mouse_proxy",
+                None
+            )
+
+            if old_proxy is not None:
+
+                try:
+                    old_proxy.disconnect()
+                except Exception:
+                    pass
+
+        coordinate_text = pg.TextItem(
+            text="",
+            color="#FFFFFF",
+            anchor=(0, 1),
+            fill=pg.mkBrush(
+                17,
+                24,
+                39,
+                210
+            ),
+            border=pg.mkPen(
+                "#8BC5FF"
+            ),
+        )
+
+        coordinate_text.setZValue(
+            1000
+        )
+
+        coordinate_text.hide()
+
+        plot.addItem(
+            coordinate_text,
+            ignoreBounds=True
+        )
+
+        def mouse_moved(event):
+
+            try:
+
+                scene_position = event[0]
+
+                if not (
+                    plot.sceneBoundingRect().contains(
+                        scene_position
+                    )
+                ):
+                    coordinate_text.hide()
+                    return
+
+                point = (
+                    plot.plotItem.vb.mapSceneToView(
+                        scene_position
+                    )
+                )
+
+                x_value = point.x()
+                y_value = point.y()
+
+                coordinate_text.setText(
+                    f"x={x_value:.2f}, "
+                    f"y={y_value:.3f}"
+                )
+
+                coordinate_text.setPos(
+                    x_value,
+                    y_value
+                )
+
+                coordinate_text.show()
+
+            except RuntimeError:
+                return
+
+        proxy = pg.SignalProxy(
+            plot.scene().sigMouseMoved,
+            rateLimit=30,
+            slot=mouse_moved,
+        )
+
+        coordinate_text._mouse_proxy = proxy
+
+        return coordinate_text
+    
+        def mouse_moved(event):
+            scene_position = event[0]
+            if plot.sceneBoundingRect().contains(scene_position):
+                point = plot.plotItem.vb.mapSceneToView(scene_position)
+                x_value = point.x()
+                y_value = point.y()
+                coordinate_text.setText(f"x={x_value:.2f}, y={y_value:.3f}")
+                coordinate_text.setPos(x_value, y_value)
+                coordinate_text.show()
+            else:
+                coordinate_text.hide()
+
+        proxy = pg.SignalProxy(
+            plot.scene().sigMouseMoved,
+            rateLimit=60,
+            slot=mouse_moved,
+        )
+        coordinate_text._mouse_proxy = proxy
+        return coordinate_text
+
+    def update_window_control_state(self):
+        uses_window = not self.detect_full_spectrum_checkbox.isChecked()
+        self.peak_min_box.setEnabled(uses_window)
+        self.peak_max_box.setEnabled(uses_window)
+
+    def get_search_bounds(self, dataset):
+        x = np.asarray(dataset["x"], dtype=float)
+        finite = x[np.isfinite(x)]
+        if len(finite) == 0:
+            return None, None
+        if self.detect_full_spectrum_checkbox.isChecked():
+            return float(np.min(finite)), float(np.max(finite))
+        return self.peak_min_box.value(), self.peak_max_box.value()
+
+    def refresh_stack_preview(self):
+        self.preview_datasets = self.model.datasets(stage="best")
+        self.stack_plot.clear()
+        self.stack_coordinate_text = self.add_coordinate_hover(self.stack_plot)
+        self.populate_reference_combo()
+
+        if not self.preview_datasets:
+            self.stack_plot.setTitle("No checked spectra available")
+            return
+
+        stage_counts = {}
+        for index, dataset in enumerate(self.preview_datasets):
+            x, normalized_y = self.normalized_dataset(dataset)
+            if len(x) == 0:
+                continue
+            shifted_y = normalized_y + index * self.preview_offset
+            self.stack_plot.plot(
+                x,
+                shifted_y,
+                pen=pg.mkPen("#8BC5FF", width=1.1),
+            )
+            pressure = dataset.get("pressure")
+            if pressure is not None:
+                label = pg.TextItem(
+                    f"{pressure:.2f} GPa",
+                    color="#E5E7EB",
+                    anchor=(0, 0.5),
+                )
+                label.setPos(x[-1], shifted_y[-1])
+                self.stack_plot.addItem(label)
+            stage = dataset.get("stage", "unknown")
+            stage_counts[stage] = stage_counts.get(stage, 0) + 1
+
+        stage_text = ", ".join(
+            f"{key}: {value}" for key, value in stage_counts.items()
+        )
+        self.input_stage_label.setText(f"Stages in preview: {stage_text}")
+        self.stack_plot.setTitle("Checked Spectra and Detected Peaks")
+        self.stack_plot.enableAutoRange()
+
+        if self.tracked_results:
+            self.draw_tracked_markers()
+
+    def normalized_dataset(self, dataset):
+        x = np.asarray(dataset["x"], dtype=float)
+        y = np.asarray(dataset["intensity"], dtype=float)
+        valid = np.isfinite(x) & np.isfinite(y)
+        x = x[valid]
+        y = y[valid]
+        if len(y) == 0:
+            return x, y
+        y = y - np.min(y)
+        maximum = np.max(y)
+        if maximum > 0:
+            y = y / maximum
+        return x, y
+
+    def populate_reference_combo(self):
+        current_path = self.reference_combo.currentData()
+        self._building_reference_list = True
+        self.reference_combo.clear()
+        for dataset in self.preview_datasets:
+            pressure = dataset.get("pressure")
+            point = dataset.get("pressure_point") or ""
+            if pressure is None:
+                label = dataset["filename"]
+            else:
+                label = f"{pressure:.2f} GPa | {point}"
+            self.reference_combo.addItem(label, dataset["filepath"])
+        self._building_reference_list = False
+
+        if current_path:
+            index = self.reference_combo.findData(current_path)
+            if index >= 0:
+                self.reference_combo.setCurrentIndex(index)
+
+    def dataset_for_path(self, filepath):
+        for index, dataset in enumerate(self.preview_datasets):
+            if dataset["filepath"] == filepath:
+                return index, dataset
+        return None, None
+
+    def reference_spectrum_changed(self):
+        if self._building_reference_list:
+            return
+        self.reference_candidates = []
+        self.reference_candidate_position = 0
+        self.candidate_status_label.setText("Candidates: not scanned")
+        self.candidate_position_label.setText("Candidate: none")
+        self.refresh_stack_preview()
+
+    def find_reference_candidates(self):
+        self.refresh_stack_preview()
+        filepath = self.reference_combo.currentData()
+        stack_index, dataset = self.dataset_for_path(filepath)
+        if dataset is None:
+            QMessageBox.information(
                 self,
-                "Invalid Peak Window",
-                "The minimum Raman shift must be smaller than the maximum.",
+                "No Reference Spectrum",
+                "Choose a checked spectrum first.",
             )
             return
 
+        x_min, x_max = self.get_search_bounds(dataset)
+        if x_min is None or x_min >= x_max:
+            QMessageBox.warning(
+                self,
+                "Invalid Peak Range",
+                "The peak-search range is invalid.",
+            )
+            return
+
+        candidates = find_peak_candidates(
+            x=dataset["x"],
+            intensity=dataset["intensity"],
+            x_min=x_min,
+            x_max=x_max,
+            prominence_fraction=self.prominence_box.value(),
+            minimum_distance=5,
+        )
+        self.reference_candidates = [
+            {
+                "position": float(position),
+                "intensity": float(intensity),
+                "prominence": float(prominence),
+            }
+            for position, intensity, prominence in zip(
+                candidates["positions"],
+                candidates["intensities"],
+                candidates["prominences"],
+            )
+        ]
+        self.reference_candidate_position = 0
+        self.candidate_status_label.setText(
+            f"Candidates: {len(self.reference_candidates)}"
+        )
+        self.draw_reference_candidates(stack_index, dataset)
+        self.update_reference_candidate_label()
+
+    def draw_reference_candidates(self, stack_index, dataset):
+        if not self.reference_candidates:
+            return
+        x, normalized_y = self.normalized_dataset(dataset)
+        if len(x) == 0:
+            return
+        positions = np.asarray(
+            [candidate["position"] for candidate in self.reference_candidates],
+            dtype=float,
+        )
+        indices = np.asarray(
+            [int(np.argmin(np.abs(x - position))) for position in positions],
+            dtype=int,
+        )
+        marker_y = normalized_y[indices] + stack_index * self.preview_offset
+        self.stack_plot.plot(
+            x[indices],
+            marker_y,
+            pen=None,
+            symbol="o",
+            symbolSize=8,
+            symbolBrush="#B58AD8",
+            symbolPen="#FFFFFF",
+        )
+        self.draw_active_reference_candidate(stack_index, dataset)
+
+    def draw_active_reference_candidate(self, stack_index, dataset):
+        if not self.reference_candidates:
+            return
+        candidate = self.reference_candidates[self.reference_candidate_position]
+        x, normalized_y = self.normalized_dataset(dataset)
+        if len(x) == 0:
+            return
+        index = int(np.argmin(np.abs(x - candidate["position"])))
+        self.stack_plot.plot(
+            [x[index]],
+            [normalized_y[index] + stack_index * self.preview_offset],
+            pen=None,
+            symbol="o",
+            symbolSize=15,
+            symbolBrush="#8BC5FF",
+            symbolPen="#FFFFFF",
+        )
+
+    def update_reference_candidate_label(self):
+        if not self.reference_candidates:
+            self.candidate_position_label.setText("Candidate: none")
+            return
+        candidate = self.reference_candidates[self.reference_candidate_position]
+        self.candidate_position_label.setText(
+            f"Candidate {self.reference_candidate_position + 1} / "
+            f"{len(self.reference_candidates)} | "
+            f"{candidate['position']:.2f} cm^-1 | "
+            f"prominence {candidate['prominence']:.3g}"
+        )
+
+    def next_reference_candidate(self):
+        if not self.reference_candidates:
+            return
+        self.reference_candidate_position = (
+            self.reference_candidate_position + 1
+        ) % len(self.reference_candidates)
+        self.refresh_stack_preview()
+        stack_index, dataset = self.dataset_for_path(
+            self.reference_combo.currentData()
+        )
+        self.draw_reference_candidates(stack_index, dataset)
+        self.update_reference_candidate_label()
+
+    def previous_reference_candidate(self):
+        if not self.reference_candidates:
+            return
+        self.reference_candidate_position = (
+            self.reference_candidate_position - 1
+        ) % len(self.reference_candidates)
+        self.refresh_stack_preview()
+        stack_index, dataset = self.dataset_for_path(
+            self.reference_combo.currentData()
+        )
+        self.draw_reference_candidates(stack_index, dataset)
+        self.update_reference_candidate_label()
+
+    def result_position(self, result):
+        return float(result.get("center", result.get("position", np.nan)))
+
+    def track_mode_automatically(self):
         datasets = self.model.datasets(stage="best")
         if not datasets:
             QMessageBox.information(
                 self,
                 "No Spectra Available",
-                "Import and check spectra in the Spectra Stack tab first.",
+                "Import and check spectra in Spectra Stack first.",
+            )
+            return
+
+        try:
+            results = track_peak_sequentially(
+                datasets=datasets,
+                initial_position=self.initial_position_box.value(),
+                left_window=self.search_left_box.value(),
+                right_window=self.search_right_box.value(),
+                subtract_local_baseline=(
+                    self.local_baseline_checkbox.isChecked()
+                ),
+                smooth=self.smooth_detection_checkbox.isChecked(),
+                savgol_window=self.savgol_window_box.value(),
+                polyorder=self.polyorder_box.value(),
+                fit_model=self.auto_model_combo.currentText().lower(),
+                fit_half_width=self.fit_half_width_box.value(),
+                use_fitted_center=(
+                    self.use_fitted_center_checkbox.isChecked()
+                ),
+            )
+        except Exception as error:
+            QMessageBox.critical(
+                self,
+                "Automatic Tracking Error",
+                str(error),
+            )
+            return
+
+        successful = [item for item in results if item.get("success")]
+        if not successful:
+            QMessageBox.information(
+                self,
+                "No Mode Tracked",
+                "No valid pressure points were found in the moving search window.",
+            )
+            return
+
+        self.tracked_results = successful
+        key = (
+            f"automatic_{self.initial_position_box.value():.2f}_"
+            f"{self.auto_model_combo.currentText()}"
+        )
+        serializable = []
+        for result in successful:
+            serializable.append(
+                {
+                    key: value
+                    for key, value in result.items()
+                    if not isinstance(value, np.ndarray)
+                }
+            )
+        self.model.tracked_peaks[key] = serializable
+        self.model.mark_modified()
+        self.update_tracking_plot()
+        self.update_table()
+        self.refresh_stack_preview()
+
+    def track_peak(self):
+        datasets = self.model.datasets(stage="best")
+        if not datasets:
+            QMessageBox.information(
+                self,
+                "No Spectra Available",
+                "Import and check spectra in Spectra Stack first.",
+            )
+            return
+
+        if self.detect_full_spectrum_checkbox.isChecked():
+            QMessageBox.information(
+                self,
+                "Choose a Tracking Window",
+                "Full-spectrum search is for reviewing all candidates. "
+                "For pressure tracking, turn off Search Entire Spectrum and "
+                "enter a window containing one physical Raman mode.",
+            )
+            return
+
+        x_min = self.peak_min_box.value()
+        x_max = self.peak_max_box.value()
+        if x_min >= x_max:
+            QMessageBox.warning(
+                self,
+                "Invalid Peak Window",
+                "Minimum Raman shift must be smaller than maximum.",
             )
             return
 
@@ -156,59 +768,101 @@ class PeakTrackingView(QWidget):
             prominence_fraction=self.prominence_box.value(),
             minimum_distance=5,
         )
-
         if not results:
             QMessageBox.information(
                 self,
                 "No Peaks Found",
-                "No peak candidates were found in the selected Raman-shift window.",
+                "No peak candidates were found in the selected window.",
             )
             return
 
         self.tracked_results = results
-        tracking_key = f"{x_min:.2f}_{x_max:.2f}"
-        self.model.tracked_peaks[tracking_key] = [dict(result) for result in results]
+        key = f"{x_min:.2f}_{x_max:.2f}"
+        self.model.tracked_peaks[key] = [dict(result) for result in results]
         self.model.mark_modified()
-        self.update_plot()
+        self.update_tracking_plot()
         self.update_table()
+        self.refresh_stack_preview()
+        self.draw_tracked_markers()
 
-    def update_plot(self):
-        self.plot_widget.clear()
+    def draw_tracked_markers(self):
         if not self.tracked_results:
             return
+        by_path = {result["filepath"]: result for result in self.tracked_results}
+        marker_x = []
+        marker_y = []
+        for stack_index, dataset in enumerate(self.preview_datasets):
+            result = by_path.get(dataset["filepath"])
+            if result is None:
+                continue
+            x, normalized_y = self.normalized_dataset(dataset)
+            if len(x) == 0:
+                continue
+            point_index = int(np.argmin(np.abs(x - self.result_position(result))))
+            marker_x.append(x[point_index])
+            marker_y.append(
+                normalized_y[point_index] + stack_index * self.preview_offset
+            )
+        if marker_x:
+            self.stack_plot.plot(
+                marker_x,
+                marker_y,
+                pen=None,
+                symbol="o",
+                symbolSize=10,
+                symbolBrush="#B58AD8",
+                symbolPen="#FFFFFF",
+            )
 
+    def update_tracking_plot(self):
+        self.tracking_plot.clear()
+        self.tracking_coordinate_text = self.add_coordinate_hover(
+            self.tracking_plot
+        )
+        if not self.tracked_results:
+            return
         pressures = np.asarray(
-            [result["pressure"] for result in self.tracked_results], dtype=float
+            [result["pressure"] for result in self.tracked_results],
+            dtype=float,
         )
         positions = np.asarray(
-            [result["position"] for result in self.tracked_results], dtype=float
+            [self.result_position(result) for result in self.tracked_results],
+            dtype=float,
         )
-
-        self.plot_widget.plot(
+        self.tracking_plot.plot(
             pressures,
             positions,
             pen=pg.mkPen(color="#8BC5FF", width=2),
             symbol="o",
-            symbolSize=8,
+            symbolSize=9,
             symbolBrush="#B58AD8",
             symbolPen="#FFFFFF",
         )
-        self.plot_widget.setTitle("Peak Position vs Pressure")
-        self.plot_widget.enableAutoRange()
+        self.tracking_plot.enableAutoRange()
 
     def update_table(self):
         self.results_table.setRowCount(len(self.tracked_results))
-
         for row, result in enumerate(self.tracked_results):
-            items = [
-                QTableWidgetItem(f"{result['pressure']:.2f}"),
-                QTableWidgetItem(f"{result['position']:.2f}"),
-                QTableWidgetItem(str(result.get("pressure_point", ""))),
-                QTableWidgetItem(result.get("stage", "")),
+            center = self.result_position(result)
+            error = result.get("center_error", np.nan)
+            fwhm = result.get("fwhm", np.nan)
+            error_text = f"{error:.3f}" if np.isfinite(error) else ""
+            fwhm_text = f"{fwhm:.3f}" if np.isfinite(fwhm) else ""
+            values = [
+                f"{result['pressure']:.2f}",
+                f"{center:.3f}",
+                error_text,
+                fwhm_text,
+                str(result.get("pressure_point", "")),
+                result.get("stage", ""),
+                result.get("fit_model", "detected maximum"),
             ]
-            for column, item in enumerate(items):
-                self.results_table.setItem(row, column, item)
-
+            for column, value in enumerate(values):
+                self.results_table.setItem(
+                    row,
+                    column,
+                    QTableWidgetItem(value),
+                )
         self.results_table.resizeColumnsToContents()
         self.result_count_label.setText(
             f"Tracked points: {len(self.tracked_results)}"
@@ -216,17 +870,23 @@ class PeakTrackingView(QWidget):
 
     def clear_results(self):
         self.tracked_results = []
-        self.plot_widget.clear()
+        self.reference_candidates = []
+        self.reference_candidate_position = 0
+        self.candidate_status_label.setText("Candidates: not scanned")
+        self.candidate_position_label.setText("Candidate: none")
+        self.tracking_plot.clear()
         self.results_table.setRowCount(0)
         self.result_count_label.setText("Tracked points: 0")
+        self.refresh_stack_preview()
 
     def export_csv(self):
         if not self.tracked_results:
             QMessageBox.information(
-                self, "No Tracking Data", "Create a peak-tracking figure first."
+                self,
+                "No Tracking Data",
+                "Create a peak-tracking figure first.",
             )
             return
-
         filepath, _ = QFileDialog.getSaveFileName(
             self,
             "Export Peak Tracking Data",
@@ -237,17 +897,20 @@ class PeakTrackingView(QWidget):
             return
         if not filepath.lower().endswith(".csv"):
             filepath += ".csv"
-
         try:
-            with open(filepath, "w", newline="", encoding="utf-8") as output_file:
-                writer = csv.writer(output_file)
+            with open(filepath, "w", newline="", encoding="utf-8") as handle:
+                writer = csv.writer(handle)
                 writer.writerow(
                     [
                         "pressure_gpa",
-                        "raman_shift_cm-1",
+                        "fitted_center_cm-1",
+                        "center_error_cm-1",
+                        "fwhm_cm-1",
+                        "detected_position_cm-1",
                         "pressure_point",
                         "processing_stage",
-                        "prominence",
+                        "fit_model",
+                        "fit_success",
                         "filename",
                     ]
                 )
@@ -255,85 +918,342 @@ class PeakTrackingView(QWidget):
                     writer.writerow(
                         [
                             result["pressure"],
-                            result["position"],
+                            self.result_position(result),
+                            result.get("center_error", ""),
+                            result.get("fwhm", ""),
+                            result.get("detected_position", ""),
                             result.get("pressure_point", ""),
                             result.get("stage", ""),
-                            result["prominence"],
-                            result["filename"],
+                            result.get("fit_model", ""),
+                            result.get("fit_success", ""),
+                            result.get("filename", ""),
                         ]
                     )
             QMessageBox.information(
-                self, "Export Complete", f"Peak-tracking data saved to:\n\n{filepath}"
+                self,
+                "Export Complete",
+                f"Peak-tracking data saved to:\n\n{filepath}",
             )
         except Exception as error:
             QMessageBox.critical(self, "Export Error", str(error))
 
     def export_figure(self):
+
         if not self.tracked_results:
+
             QMessageBox.information(
-                self, "No Tracking Figure", "Create a peak-tracking figure first."
+                self,
+                "No Tracking Figure",
+                "Track a Raman mode first."
             )
+
             return
 
-        filepath, selected_filter = QFileDialog.getSaveFileName(
-            self,
-            "Export Peak Tracking Figure",
-            "peak_position_vs_pressure.png",
-            "PNG Image (*.png);;SVG Vector Graphic (*.svg);;JPEG Image (*.jpg *.jpeg)",
+        filepath, selected_filter = (
+            QFileDialog.getSaveFileName(
+                self,
+                "Export Publication Peak Figure",
+                "peak_position_vs_pressure.png",
+                (
+                    "PNG Image (*.png);;"
+                    "SVG Vector Graphic (*.svg);;"
+                    "JPEG Image (*.jpg *.jpeg)"
+                )
+            )
         )
+
         if not filepath:
             return
 
-        selected = selected_filter.lower()
-        lower_path = filepath.lower()
-        if "svg" in selected and not lower_path.endswith(".svg"):
-            filepath += ".svg"
-        elif "jpeg" in selected and not lower_path.endswith((".jpg", ".jpeg")):
-            filepath += ".jpg"
-        elif "png" in selected and not lower_path.endswith(".png"):
-            filepath += ".png"
+        selected_filter_lower = (
+            selected_filter.lower()
+        )
+
+        filepath_lower = (
+            filepath.lower()
+        )
+
+        if "svg" in selected_filter_lower:
+
+            if not filepath_lower.endswith(
+                ".svg"
+            ):
+                filepath += ".svg"
+
+        elif "jpeg" in selected_filter_lower:
+
+            if not (
+                filepath_lower.endswith(".jpg")
+                or filepath_lower.endswith(".jpeg")
+            ):
+                filepath += ".jpg"
+
+        else:
+
+            if not filepath_lower.endswith(
+                ".png"
+            ):
+                filepath += ".png"
 
         pressures = np.asarray(
-            [result["pressure"] for result in self.tracked_results], dtype=float
+            [
+                result["pressure"]
+                for result
+                in self.tracked_results
+            ],
+            dtype=float
         )
-        positions = np.asarray(
-            [result["position"] for result in self.tracked_results], dtype=float
+
+        centers = np.asarray(
+            [
+                self.result_position(
+                    result
+                )
+                for result
+                in self.tracked_results
+            ],
+            dtype=float
         )
+
+        errors = np.asarray(
+            [
+                result.get(
+                    "center_error",
+                    np.nan
+                )
+                for result
+                in self.tracked_results
+            ],
+            dtype=float
+        )
+
+        valid = (
+            np.isfinite(pressures)
+            & np.isfinite(centers)
+        )
+
+        pressures = pressures[
+            valid
+        ]
+
+        centers = centers[
+            valid
+        ]
+
+        errors = errors[
+            valid
+        ]
+
+        if len(pressures) == 0:
+
+            QMessageBox.warning(
+                self,
+                "Export Error",
+                "No valid tracked points are available."
+            )
+
+            return
 
         try:
-            figure, axis = plt.subplots(figsize=(6.5, 5.0), facecolor="white")
-            axis.set_facecolor("white")
-            axis.plot(
-                pressures,
-                positions,
-                color="black",
-                linewidth=1.2,
-                marker="o",
-                markersize=5,
+
+            figure, axis = plt.subplots(
+                figsize=(6.5, 5.0),
+                facecolor="white"
             )
-            axis.set_xlabel("Pressure (GPa)", fontsize=12)
-            axis.set_ylabel(r"Raman shift (cm$^{-1}$)", fontsize=12)
-            axis.tick_params(direction="out", labelsize=10, length=5, width=1.0)
-            axis.spines["top"].set_visible(False)
-            axis.spines["right"].set_visible(False)
-            axis.grid(False)
+
+            axis.set_facecolor(
+                "white"
+            )
+
+            usable_errors = (
+                np.isfinite(errors)
+                & (errors >= 0)
+            )
+
+            if np.any(
+                usable_errors
+            ):
+
+                axis.errorbar(
+                    pressures[
+                        usable_errors
+                    ],
+                    centers[
+                        usable_errors
+                    ],
+                    yerr=errors[
+                        usable_errors
+                    ],
+                    fmt="o",
+                    color="black",
+                    ecolor="black",
+                    markersize=5,
+                    elinewidth=0.8,
+                    capsize=2.5,
+                    zorder=3
+                )
+
+                no_error = (
+                    ~usable_errors
+                )
+
+                if np.any(
+                    no_error
+                ):
+
+                    axis.scatter(
+                        pressures[
+                            no_error
+                        ],
+                        centers[
+                            no_error
+                        ],
+                        s=25,
+                        facecolor="black",
+                        edgecolor="black",
+                        zorder=3
+                    )
+
+            else:
+
+                axis.scatter(
+                    pressures,
+                    centers,
+                    s=25,
+                    facecolor="black",
+                    edgecolor="black",
+                    zorder=3
+                )
+
+            sort_indices = np.argsort(
+                pressures
+            )
+
+            axis.plot(
+                pressures[
+                    sort_indices
+                ],
+                centers[
+                    sort_indices
+                ],
+                color="black",
+                linewidth=1.0,
+                alpha=0.75,
+                zorder=2
+            )
+
+            axis.set_xlabel(
+                "Pressure (GPa)",
+                fontsize=12
+            )
+
+            axis.set_ylabel(
+                r"Raman shift (cm$^{-1}$)",
+                fontsize=12
+            )
+
+            axis.tick_params(
+                axis="both",
+                which="major",
+                labelsize=10,
+                direction="out",
+                length=5,
+                width=1.0,
+                colors="black"
+            )
+
+            axis.spines[
+                "top"
+            ].set_visible(
+                False
+            )
+
+            axis.spines[
+                "right"
+            ].set_visible(
+                False
+            )
+
+            axis.spines[
+                "left"
+            ].set_linewidth(
+                1.0
+            )
+
+            axis.spines[
+                "bottom"
+            ].set_linewidth(
+                1.0
+            )
+
+            axis.grid(
+                False
+            )
+
+            axis.margins(
+                x=0.05,
+                y=0.08
+            )
+
             figure.tight_layout()
 
-            extension = Path(filepath).suffix.lower()
-            if extension == ".svg":
-                figure.savefig(filepath, format="svg", facecolor="white", bbox_inches="tight")
-            elif extension in (".jpg", ".jpeg"):
-                figure.savefig(filepath, format="jpeg", dpi=600, facecolor="white", bbox_inches="tight")
-            else:
-                figure.savefig(filepath, format="png", dpi=600, facecolor="white", bbox_inches="tight")
+            extension = Path(
+                filepath
+            ).suffix.lower()
 
-            plt.close(figure)
+            if extension == ".svg":
+
+                figure.savefig(
+                    filepath,
+                    format="svg",
+                    facecolor="white",
+                    bbox_inches="tight"
+                )
+
+            elif extension in (
+                ".jpg",
+                ".jpeg"
+            ):
+
+                figure.savefig(
+                    filepath,
+                    format="jpeg",
+                    dpi=600,
+                    facecolor="white",
+                    bbox_inches="tight"
+                )
+
+            else:
+
+                figure.savefig(
+                    filepath,
+                    format="png",
+                    dpi=600,
+                    facecolor="white",
+                    bbox_inches="tight"
+                )
+
+            plt.close(
+                figure
+            )
+
             QMessageBox.information(
                 self,
                 "Export Complete",
-                f"Peak-tracking figure saved to:\n\n{filepath}",
+                (
+                    "Publication peak figure saved to:\n\n"
+                    f"{filepath}"
+                )
             )
-        except Exception as error:
-            plt.close("all")
-            QMessageBox.critical(self, "Export Error", str(error))
 
+        except Exception as error:
+
+            plt.close(
+                "all"
+            )
+
+            QMessageBox.critical(
+                self,
+                "Export Error",
+                str(error)
+            )
